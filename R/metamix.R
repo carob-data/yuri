@@ -27,10 +27,37 @@ get_license <- function(x) {
 		return(x$licenses$name)
 	}
   
-	if (!is.null(x$license)) { # Dryad
+	if (!is.null(x$license)) { # Dryad / Figshare
 		lic <- x$license
-		if (substr(lic, 1, 4) == "http") {
-			lic <- gsub(".html$", "", basename(lic))
+		if (is.list(lic)) {
+			if (!is.null(lic$name)) {
+				lic <- lic$name
+			} else if (!is.null(lic$id)) {
+				lic <- lic$id
+			} else if (!is.null(lic$url)) {
+				lic <- lic$url
+			} else if (!is.null(lic$uri)) {
+				lic <- lic$uri
+			}
+		}
+		lic <- as.character(lic)[1]
+		if (!is.na(lic) && grepl("^https?://", lic, ignore.case=TRUE)) {
+			u <- sub("^https?://(www\\.)?", "", lic, ignore.case=TRUE)
+			u <- sub("/(deed|legalcode)(\\.[a-zA-Z_-]+)?/?$", "", u, ignore.case=TRUE)
+			u <- sub("/+$", "", u)
+			if (grepl("^creativecommons\\.org/publicdomain/zero", u, ignore.case=TRUE)) {
+				lic <- sub("^creativecommons\\.org/publicdomain/zero", "CC0", u, ignore.case=TRUE)
+				lic <- toupper(gsub("/", "-", lic))
+			} else if (grepl("^creativecommons\\.org/licenses/", u, ignore.case=TRUE)) {
+				lic <- sub("^creativecommons\\.org/licenses", "CC", u, ignore.case=TRUE)
+				lic <- toupper(gsub("/", "-", lic))
+			} else if (grepl("^licensebuttons\\.net/l/", u, ignore.case=TRUE)) {
+				lic <- sub("^licensebuttons\\.net/l", "CC", u, ignore.case=TRUE)
+				lic <- sub("/88x31\\.png$", "", lic, ignore.case=TRUE)
+				lic <- toupper(gsub("/", "-", lic))
+			} else {
+				lic <- gsub("\\.html$", "", basename(u))
+			}
 		}
 		return(lic)
 	}
