@@ -363,6 +363,7 @@ LSMS_metadata <- function(uri, group, path, major, minor, ...) {
 		title= tit,
 		authors=NA,
 		authors_email=NA,
+		authors_orcid=NA,
 		publication=NA,
 		date_published=dat,
 		description=des,

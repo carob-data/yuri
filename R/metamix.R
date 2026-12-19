@@ -192,17 +192,32 @@ get_authors <- function(x) {
 
 	anames <- NULL
 	emails <- NULL
+	orcids <- NULL
 	i <- which(x$data$latestVersion$metadataBlocks$citation$fields$typeName == "author")
 	if (length(i) > 0) {
 		av <- x$data$latestVersion$metadataBlocks$citation$fields$value[[i]]
 		anames <- av$authorName$value
 		if (!is.null(av$authorEmail)) emails <- av$authorEmail$value
+		if (!is.null(av$authorIdentifier)) {
+			orcids <- av$authorIdentifier$value
+			if (!is.null(av$authorIdentifierScheme)) {
+				sch <- toupper(trimws(as.character(av$authorIdentifierScheme$value)))
+				orcids[!is.na(sch) & nzchar(sch) & sch != "ORCID"] <- NA_character_
+			}
+		}
 	}
 	if (is.null(anames)) {
 		r <- x$result
 		if (!is.null(r)) {
 			aut <- as.character(unlist(r$creator, use.names = FALSE))
 			aem <- as.character(unlist(r$creator_email, use.names = FALSE))
+			aor <- rep(NA_character_, length(aut))
+			if (!is.null(r$creator_id)) {
+				cid <- as.character(unlist(r$creator_id, use.names = FALSE))
+				ctype <- if (!is.null(r$creatorid_type)) toupper(trimws(as.character(unlist(r$creatorid_type, use.names = FALSE)))) else rep("ORCID", length(cid))
+				cid[!is.na(ctype) & nzchar(ctype) & ctype != "ORCID"] <- NA_character_
+				if (length(cid) >= 1) aor[seq_len(min(length(aor), length(cid)))] <- cid[seq_len(min(length(aor), length(cid)))]
+			}
 			pkeys <- grep("^contributor_person$|^contributor_person_[0-9]+$", names(r), value=TRUE)
 			if (length(pkeys) > 0) {
 				pkeys <- pkeys[gtools::mixedorder(pkeys)]
@@ -215,9 +230,11 @@ get_authors <- function(x) {
 				}, character(1), USE.NAMES=FALSE)
 				anames <- c(aut, persons)
 				emails <- c(aem, pemails)
+				orcids <- c(aor, rep(NA_character_, length(persons)))
 			} else {
 				anames <- aut
 				emails <- aem
+				orcids <- aor
 			}
 		}
 	}
@@ -227,13 +244,16 @@ get_authors <- function(x) {
 		if (!is.null(creators)) {
 			anames <- creators$name
 			if (!is.null(creators$email)) emails <- creators$email
+			if (!is.null(creators$orcid)) orcids <- creators$orcid
 		}
 		if (!is.null(x$contributors)) {
 			ct <- x$contributors
 			cn <- if (!is.null(ct$title)) ct$title else ct$name
 			ce <- if (!is.null(ct$email)) ct$email else NULL
+			co <- if (!is.null(ct$orcid)) ct$orcid else rep(NA_character_, length(cn))
 			anames <- c(anames, cn)
 			emails <- c(emails, ce)
+			orcids <- c(orcids, co)
 		}
 	}
 	#dryad / figshare
@@ -248,12 +268,14 @@ get_authors <- function(x) {
 				anames <- aut
 			}
 			if (!is.null(aut$email)) emails <- aut$email
+			if (!is.null(aut$orcid)) orcids <- aut$orcid
+			else if (!is.null(aut$orcid_id)) orcids <- aut$orcid_id
 		}
 	}
 	if (is.null(anames)) {
-		return(list(names = as.character(NA), emails = as.character(NA)))
+		return(list(names = as.character(NA), emails = as.character(NA), orcids = as.character(NA)))
 	}
-	align_authors(anames, emails)
+	align_authors(anames, emails, orcids)
 }
 
 get_publisher <- function(x) {
@@ -281,6 +303,7 @@ meta_mix <- function(js, uri) {
 	authors <- get_authors(js)
 	authors_str <- setp(authors$names)
 	emails_str <- setp_emails(authors$emails)
+	orcids_str <- setp_emails(authors$orcids)
 	titl <- gsub("\\.\\.$", ".", paste0(get_title(js), "."))
 
 	pubdate <- c(js$data$publicationDate, js$result$creation_date, js$publicationDate, js$metadata$publication_date)
@@ -309,6 +332,7 @@ meta_mix <- function(js, uri) {
 		title = titl,
 		authors = authors_str,
 		authors_email = emails_str,
+		authors_orcid = orcids_str,
 		data_published = pubdate,
 		data_publisher = pub,
 		version = v,

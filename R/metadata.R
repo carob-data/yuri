@@ -34,21 +34,32 @@ fix_authors <- function(x) {
 }
 
 
-# Pair author names with emails (same length/order). Empty/missing emails
-# become NA; duplicate names keep the first occurrence.
+clean_orcid <- function(x) {
+	if (is.null(x) || length(x) == 0) return(character(0))
+	x <- trimws(as.character(x))
+	x <- sub("^https?://(www\\.)?orcid\\.org/", "", x, ignore.case = TRUE)
+	x <- sub("^orcid:\\s*", "", x, ignore.case = TRUE)
+	x <- toupper(trimws(x))
+	ok <- !is.na(x) & grepl("^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9X]$", x)
+	x[!ok] <- NA_character_
+	x
+}
+
+
+# Pair author names with emails and ORCIDs (same length/order). Empty/missing
+# entries become NA; duplicate names keep the first occurrence.
 # CKAN/IITA placeholders (e.g. "Not applicable") are dropped from author names.
-align_authors <- function(names, emails = NULL) {
+align_authors <- function(names, emails = NULL, orcids = NULL) {
 	names <- as.character(unlist(names, use.names = FALSE))
 	n <- length(names)
-	if (is.null(emails)) {
-		emails <- rep(NA_character_, n)
-	} else {
-		emails <- as.character(unlist(emails, use.names = FALSE))
-		if (length(emails) < n) {
-			emails <- c(emails, rep(NA_character_, n - length(emails)))
-		}
-		emails <- emails[seq_len(n)]
+	pad <- function(v) {
+		if (is.null(v)) return(rep(NA_character_, n))
+		v <- as.character(unlist(v, use.names = FALSE))
+		if (length(v) < n) v <- c(v, rep(NA_character_, n - length(v)))
+		v[seq_len(n)]
 	}
+	emails <- pad(emails)
+	orcids <- clean_orcid(pad(orcids))
 	names <- trimws(gsub("^Dr\\.|^Prof\\.", "", names))
 	emails <- trimws(emails)
 	placeholder <- c("na", "null", "none", "not applicable", "n/a")
@@ -56,8 +67,9 @@ align_authors <- function(names, emails = NULL) {
 	keep <- !is.na(names) & nzchar(names) & !(tolower(names) %in% placeholder)
 	names <- names[keep]
 	emails <- emails[keep]
+	orcids <- orcids[keep]
 	i <- !duplicated(names)
-	list(names = names[i], emails = emails[i])
+	list(names = names[i], emails = emails[i], orcids = orcids[i])
 }
 
 
@@ -117,13 +129,22 @@ meta_dataverse <- function(x) {
 	if (length(i) > 0) {
 		av <- x$data$latestVersion$metadataBlocks$citation$fields$value[[i]]
 		eml <- if (!is.null(av$authorEmail)) av$authorEmail$value else NULL
-		aa <- align_authors(av$authorName$value, eml)
+		orc <- NULL
+		if (!is.null(av$authorIdentifier)) {
+			orc <- av$authorIdentifier$value
+			if (!is.null(av$authorIdentifierScheme)) {
+				sch <- toupper(trimws(as.character(av$authorIdentifierScheme$value)))
+				orc[!is.na(sch) & nzchar(sch) & sch != "ORCID"] <- NA_character_
+			}
+		}
+		aa <- align_authors(av$authorName$value, eml, orc)
 		aut <- aa$names
 		aem <- aa$emails
+		aor <- aa$orcids
 		aff <- na.omit(unique(av$authorAffiliation$value))
 		# "producer"
 	} else {
-		aff <- aut <- aem <- as.character(NA)
+		aff <- aut <- aem <- aor <- as.character(NA)
 	}
 	
 	if (is.null(aff) || isTRUE(is.na(aff))) {
@@ -160,6 +181,7 @@ meta_dataverse <- function(x) {
 		title = titl,
 		authors = setp(aut),
 		authors_email = setp_emails(aem),
+		authors_orcid = setp_emails(aor),
 		publication = setp(doi),
 		date_published = setv(x$data$publicationDate),
 		data_organization = setp(aff),
@@ -176,6 +198,13 @@ meta_CKAN <- function(x) {
 	r <- x$result
 	aut <- as.character(unlist(r$creator, use.names = FALSE))
 	aem <- as.character(unlist(r$creator_email, use.names = FALSE))
+	aor <- rep(NA_character_, length(aut))
+	if (!is.null(r$creator_id)) {
+		cid <- as.character(unlist(r$creator_id, use.names = FALSE))
+		ctype <- if (!is.null(r$creatorid_type)) toupper(trimws(as.character(unlist(r$creatorid_type, use.names = FALSE)))) else rep("ORCID", length(cid))
+		cid[!is.na(ctype) & nzchar(ctype) & ctype != "ORCID"] <- NA_character_
+		if (length(cid) >= 1) aor[seq_len(min(length(aor), length(cid)))] <- cid[seq_len(min(length(aor), length(cid)))]
+	}
 
 	# Append contributor_person entries; placeholders dropped in align_authors().
 	pkeys <- grep("^contributor_person$|^contributor_person_[0-9]+$", names(r), value=TRUE)
@@ -190,10 +219,12 @@ meta_CKAN <- function(x) {
 		}, character(1), USE.NAMES=FALSE)
 		aut <- c(aut, persons)
 		aem <- c(aem, pemails)
+		aor <- c(aor, rep(NA_character_, length(persons)))
 	}
-	aa <- align_authors(aut, aem)
+	aa <- align_authors(aut, aem, aor)
 	aut <- aa$names
 	aem <- aa$emails
+	aor <- aa$orcids
 
 	i <- grep("contributor_projectlead_institute", names(r))
 	aff1 <- unique(unlist(r[i]))
@@ -215,6 +246,7 @@ meta_CKAN <- function(x) {
 		title = setv(r$title),
 		authors = setp(aut),
 		authors_email = setp_emails(aem),
+		authors_orcid = setp_emails(aor),
 		publication = as.character(NA),
 		date_published = setv(r$creation_date),
 		data_organization = setp(aff),
@@ -230,7 +262,8 @@ meta_CKAN <- function(x) {
 meta_zenodo <- function(x) {
 	creators <- x$metadata$creators
 	eml <- if (!is.null(creators$email)) creators$email else NULL
-	aa <- align_authors(creators$name, eml)
+	orc <- if (!is.null(creators$orcid)) creators$orcid else NULL
+	aa <- align_authors(creators$name, eml, orc)
 	aff <- if (is.null(creators) || is.null(creators$affiliation)) {
 		NULL
 	} else {
@@ -241,6 +274,7 @@ meta_zenodo <- function(x) {
 		title = setv(x$metadata$title),
 		authors = setp(aa$names),
 		authors_email = setp_emails(aa$emails),
+		authors_orcid = setp_emails(aa$orcids),
 		publication = as.character(NA),
 		date_published = setv(x$metadata$publication_date),
 		data_organization = setp(aff),
@@ -256,11 +290,13 @@ meta_zenodo <- function(x) {
 meta_dryad <- function(x) {
 	aut <- x$authors
 	eml <- NULL
+	orc <- NULL
 	if (!is.null(aut)) {
 		eml <- aut$email
+		orc <- aut$orcid
 		aut <- paste0(aut$lastName, ", ", aut$firstName)
 	}
-	aa <- align_authors(aut, eml)
+	aa <- align_authors(aut, eml, orc)
 	pub <- x$relatedWorks
 	if (NROW(pub) > 0) {
 		doipub <- pub[pub$identifierType == "DOI", ]
@@ -278,6 +314,7 @@ meta_dryad <- function(x) {
 		title = cleaner(setv(x$title)),
 		authors = setp(aa$names),
 		authors_email = setp_emails(aa$emails),
+		authors_orcid = setp_emails(aa$orcids),
 		publication = pub,
 		date_published = setv(x$publicationDate),
 		data_organization = setp(unique(x$authors$affiliation)),
@@ -301,13 +338,15 @@ meta_figshare <- function(x, path) {
 
 	aut <- x$authors$full_name
 	eml <- if (!is.null(x$authors$email)) x$authors$email else NULL
-	aa <- align_authors(aut, eml)
+	orc <- if (!is.null(x$authors$orcid_id)) x$authors$orcid_id else NULL
+	aa <- align_authors(aut, eml, orc)
 
 	data.frame(
 		license = licenses,
 		title = setv(x$title),
 		authors = setp(aa$names),
 		authors_email = setp_emails(aa$emails),
+		authors_orcid = setp_emails(aa$orcids),
 		publication = setp(x$references),
 		date_published = setv(x$modified_date),  # created_date
 		data_organization = setp(unique(x$institution_id)),
