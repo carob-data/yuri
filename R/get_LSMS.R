@@ -168,19 +168,37 @@
 ## followed within ~10 lines by an `href="..."` and `title="..."`).
 .lsms_find_data_url <- function(html) {
 	## --- Modern markup -------------------------------------------------
-	## Pull out every <a class="download" ...> whose href points to a
-	## /catalog/<sid>/download/<rid> URL on this catalog.
-	a_pat <- '<a[^>]*\\bclass="[^"]*\\bdownload\\b[^"]*"[^>]*href="(https?://[^"]+/catalog/\\d+/download/\\d+[^"]*)"[^>]*>'
-	hits  <- regmatches(html, gregexpr(a_pat, html, perl = TRUE))[[1]]
-	if (length(hits) > 0) {
-		hrefs <- sub('.*href="([^"]+)".*', "\\1", hits)
-		fnames <- ifelse(grepl('data-filename="', hits),
-		                 sub('.*data-filename="([^"]*)".*', "\\1", hits), "")
-		exts <- ifelse(grepl('data-extension="', hits),
-		               sub('.*data-extension="([^"]*)".*', "\\1", hits), "")
-		## Prefer CSV, then ASCII, then anything else.
-		score <- ifelse(grepl("csv",   fnames, ignore.case = TRUE) | tolower(exts) == "csv",   3L,
-		         ifelse(grepl("ascii", fnames, ignore.case = TRUE) | tolower(exts) == "asc",   2L, 1L))
+	## Pull out every download anchor whose href points to a
+	## /catalog/<sid>/download/<rid> URL. Attribute order varies:
+	## some pages put class before href, others put href first.
+	a_pat <- "<a\\b[^>]*>"
+	tags <- regmatches(html, gregexpr(a_pat, html, perl = TRUE))[[1]]
+	is_dl <- grepl('class="[^"]*\\bdownload\\b', tags, perl = TRUE)
+	hrefs <- ifelse(grepl('href="https?://[^"]+/catalog/[0-9]+/download/[0-9]+', tags, perl = TRUE),
+		sub('.*href="([^"]+)".*', "\\1", tags), NA_character_)
+	keep <- is_dl & !is.na(hrefs)
+	if (any(keep)) {
+		tags <- tags[keep]
+		hrefs <- sub('.*href="([^"]+)".*', "\\1", tags)
+		## one tag per href; later copies repeat the same file
+		tags <- tags[!duplicated(hrefs)]
+		hrefs <- hrefs[!duplicated(hrefs)]
+		fnames <- ifelse(grepl('data-filename="', tags),
+		                 sub('.*data-filename="([^"]*)".*', "\\1", tags), "")
+		exts <- ifelse(grepl('data-extension="', tags),
+		               sub('.*data-extension="([^"]*)".*', "\\1", tags), "")
+		## Uganda UNPS 2015-2016, catalog 3460: the CSV zip downloads truncated.
+		## Use the Stata 14 zip for this study only.
+		if (any(grepl("/catalog/3460/download/", hrefs, fixed = TRUE))) {
+			stata14 <- grepl("STATA14", fnames, ignore.case = TRUE)
+			if (!any(stata14)) return(NULL)
+			return(hrefs[which(stata14)[1]])
+		}
+		## Prefer CSV, then ASCII, then English Stata, then other Stata, then anything else.
+		score <- ifelse(grepl("csv", fnames, ignore.case = TRUE) | tolower(exts) == "csv", 5L,
+			ifelse(grepl("ascii", fnames, ignore.case = TRUE) | tolower(exts) == "asc", 4L,
+			ifelse(grepl("stata", fnames, ignore.case = TRUE) & grepl("english", fnames, ignore.case = TRUE), 3L,
+			ifelse(grepl("stata", fnames, ignore.case = TRUE), 2L, 1L))))
 		i <- which.max(score)
 		return(hrefs[i])
 	}
@@ -236,11 +254,114 @@ debug_lsms <- function(username, password, path = tempdir()) {
 }
 
 
-get_LSMS <- function(uri, path, username, password, cache=TRUE) {
+## Read a named control from the NADA access-application form.
+.lsms_form_control <- function(form, name) {
+	pat <- paste0("(?is)<(?:input|textarea)\\b[^>]*\\bname=\"", name, "\"[^>]*>")
+	tag <- regmatches(form, regexpr(pat, form, perl = TRUE))
+	if (length(tag) != 1L || !nzchar(tag)) return(NULL)
+	if (grepl("(?i)^<textarea", tag, perl = TRUE)) {
+		body <- sub(paste0("(?is)^<textarea\\b[^>]*>|</textarea>.*$"), "", 
+			regmatches(form, regexpr(paste0("(?is)<textarea\\b[^>]*\\bname=\"", name, "\"[^>]*>.*?</textarea>"), form, perl = TRUE)),
+			perl = TRUE)
+		return(body)
+	}
+	val <- regmatches(tag, regexpr('(?i)\\bvalue="[^"]*"', tag, perl = TRUE))
+	if (length(val) != 1L || !nzchar(val)) return("")
+	sub('"$', "", sub('(?i)^value="', "", val, perl = TRUE), perl = TRUE)
+}
+
+## Parse the public-use access application. Returns NULL when the page is not that form.
+.lsms_access_form <- function(html) {
+	if (is.null(html) || !grepl("Application for Access to a Public Use Dataset", html, fixed = TRUE)) {
+		return(NULL)
+	}
+	form <- regmatches(html, regexpr("(?is)<form\\b[^>]*\\bid=\"orderform\"[^>]*>.*?</form>", html, perl = TRUE))
+	if (length(form) != 1L || !nzchar(form)) return(NULL)
+	open <- regmatches(form, regexpr("(?is)<form\\b[^>]*>", form, perl = TRUE))
+	action <- ""
+	am <- regmatches(open, regexpr('(?i)\\baction="[^"]*"', open, perl = TRUE))
+	if (length(am) == 1L && nzchar(am)) action <- sub('"$', "", sub('(?i)^action="', "", am, perl = TRUE), perl = TRUE)
+	fields <- list(
+		ncsrf = .lsms_form_control(form, "ncsrf"),
+		surveytitle = .lsms_form_control(form, "surveytitle"),
+		surveyid = .lsms_form_control(form, "surveyid"),
+		id = .lsms_form_control(form, "id")
+	)
+	list(
+		action = action,
+		fields = fields,
+		need_abstract = !is.null(.lsms_form_control(form, "abstract")),
+		need_agree = !is.null(.lsms_form_control(form, "chk_agree")),
+		form = form
+	)
+}
+
+.lsms_stored_abstract <- function(abstract = NULL) {
+	if (!is.null(abstract)) {
+		abstract <- trimws(as.character(abstract)[1])
+		if (nzchar(abstract)) return(abstract)
+	}
+	stored <- tryCatch(.yuri_environment$LSMS$abstract, error = function(e) NULL)
+	if (is.null(stored)) return(NULL)
+	stored <- trimws(as.character(stored)[1])
+	if (!nzchar(stored)) return(NULL)
+	stored
+}
+
+## Names of access-form fields the downloader cannot fill from the page or from stored settings.
+.lsms_access_missing <- function(html, abstract = NULL) {
+	frm <- .lsms_access_form(html)
+	if (is.null(frm)) return(character())
+	missing <- character()
+	if (is.null(frm$fields$ncsrf) || !nzchar(frm$fields$ncsrf)) missing <- c(missing, "ncsrf")
+	if (isTRUE(frm$need_abstract) && is.null(.lsms_stored_abstract(abstract))) {
+		missing <- c(missing, "abstract")
+	}
+	missing
+}
+
+## Submit the access application once, using the logged-in session.
+## Stops before posting when a required field is not available.
+.lsms_submit_access <- function(html, hndl, page_url, abstract = NULL) {
+	frm <- .lsms_access_form(html)
+	if (is.null(frm)) {
+		stop("LSMS access form: no application form found at ", page_url, call. = FALSE)
+	}
+	missing <- .lsms_access_missing(html, abstract)
+	if (length(missing)) {
+		stop("LSMS access form needs information that is not available to the downloader: ",
+			paste(missing, collapse = ", "),
+			". The form requires a short description of the research project (abstract). ",
+			"Supply it as LSMS abstract before the form can be submitted.",
+			call. = FALSE)
+	}
+	body <- list(
+		ncsrf = frm$fields$ncsrf,
+		surveytitle = if (is.null(frm$fields$surveytitle)) "" else frm$fields$surveytitle,
+		surveyid = if (is.null(frm$fields$surveyid)) "" else frm$fields$surveyid,
+		id = if (is.null(frm$fields$id)) "" else frm$fields$id,
+		abstract = .lsms_stored_abstract(abstract)
+	)
+	if (isTRUE(frm$need_agree)) body$chk_agree <- "on"
+	body$submit <- "Submit"
+	action <- frm$action
+	if (!nzchar(action)) action <- page_url
+	resp <- httr::POST(action, body = body, encode = "form", handle = hndl)
+	resp <- .follow_refresh(resp, hndl)
+	out <- tryCatch(httr::content(resp, as = "text", encoding = "UTF-8"), error = function(e) "")
+	if (is.null(out)) out <- ""
+	attr(out, "status") <- resp$status_code
+	out
+}
+
+get_LSMS <- function(uri, path, username, password, cache=TRUE, abstract=NULL) {
 
 	fok <- file.path(path, "ok.txt")
 	if (cache && file.exists(fok)) {
-		return(list.files(path, recursive=TRUE, full.names=TRUE))
+		ff <- list.files(path, recursive=TRUE, full.names=TRUE)
+		# A previous failed download may have left ok.txt without microdata.
+		has_data <- any(grepl("\\.(csv|dta|sav|zip)$", ff, ignore.case = TRUE))
+		if (has_data) return(ff)
 	}
 	if (is.null(username) || is.null(password)) {
 		stop("LSMS credentials not found. Add them to passwords.R, e.g.:\n",
@@ -281,6 +402,23 @@ get_LSMS <- function(uri, path, username, password, cache=TRUE) {
 	}
 
 	durl <- .lsms_find_data_url(r)
+	if (is.null(durl) && !is.null(.lsms_access_form(r))) {
+		# One submission only. A rejected application is saved and not retried.
+		r <- .lsms_submit_access(r, hndl, url, abstract)
+		if (.lsms_login_wall(r)) {
+			stop("LSMS login: not authenticated after the access application at ", url,
+			     " (the page shows 'Login to access data').")
+		}
+		durl <- .lsms_find_data_url(r)
+		if (is.null(durl)) {
+			try(writeLines(r, file.path(path, "get-microdata.html")), silent = TRUE)
+			st <- attr(r, "status")
+			if (is.null(st)) st <- "unknown"
+			stop("LSMS access form: submission did not return a download link (HTTP ",
+				st, "). The response was saved as get-microdata.html.",
+				call. = FALSE)
+		}
+	}
 	if (is.null(durl)) {
 		haveData <- FALSE
 		# Save the page so we can adapt the parser if the markup changes again.
@@ -333,9 +471,8 @@ get_LSMS <- function(uri, path, username, password, cache=TRUE) {
 		}
 	}
 	
-	writeLines(c(utils::timestamp(quiet=TRUE), uri), fok)
-
 	if (haveData) {
+		writeLines(c(utils::timestamp(quiet=TRUE), uri), fok)
 		return(list.files(path, recursive=TRUE, full.names=TRUE))
 	} else {
 		return(NULL)
@@ -349,8 +486,15 @@ LSMS_metadata <- function(uri, group, path, major, minor, ...) {
 	suri <- yuri::simpleURI(uri)
 	mf <- readLines(file.path(path, "data/raw", group, suri, "study-description.html"))
 	tit <- gsub("<title>|</title>", "", grep("<title>", mf, value=TRUE))
-	dat <- trimws(mf[grep("Date of Metadata Production", mf)+2])
-	dat <- gsub("<p>|</p>|<span>|</span>", "", dat)
+	hit <- grep("Date of Metadata Production", mf)
+	if (length(hit) == 0L) {
+		dat <- NA
+	} else {
+		# The date may sit on the label line or a few lines below it.
+		chunk <- paste(mf[hit[1]:min(length(mf), hit[1] + 6L)], collapse = " ")
+		mdat <- regmatches(chunk, regexpr("[0-9]{4}-[0-9]{2}(-[0-9]{2})?", chunk))
+		dat <- if (length(mdat) == 1L && nzchar(mdat)) mdat else NA
+	}
 	des <- trimws(grep("Abstract", mf, value=TRUE)[1])
 	des <- strsplit(des, "Geographic coverage")[[1]][1]
 	des <- gsub('\"|\\\\r|\\\\n', "", des)

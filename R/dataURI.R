@@ -48,10 +48,16 @@ authenticate <- function(x) {
 			if (is.null(v$username) || is.null(v$password)) {
 				stop("authenticate: ", svc, " requires 'username' and 'password'")
 			}
-			.yuri_environment[[svc]] <- list(
+			stored <- list(
 				username = as.character(v$username)[1],
 				password = as.character(v$password)[1]
 			)
+			# Optional intended-use text for the LSMS public-use access form.
+			# Login itself still needs only username and password.
+			if (svc == "LSMS" && !is.null(v$abstract)) {
+				stored$abstract <- as.character(v$abstract)[1]
+			}
+			.yuri_environment[[svc]] <- stored
 		} else {
 			.yuri_environment[[svc]] <- v
 		}
