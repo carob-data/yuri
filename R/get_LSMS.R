@@ -481,6 +481,57 @@ get_LSMS <- function(uri, path, username, password, cache=TRUE, abstract=NULL) {
 
 
 
+# Citation from the saved LSMS catalog page, in the same form as get_citation().
+# Returns NA when the catalog page does not name both a title and a creator.
+lsms_catalog_citation <- function(mf, uri, date_published) {
+	txt <- paste(mf, collapse="\n")
+	blk <- regmatches(txt, regexpr("(?s)<script type=\"application/ld\\+json\">.*?</script>", txt, perl=TRUE))
+	if (length(blk) != 1L) return(NA_character_)
+	js <- sub("(?s)^<script type=\"application/ld\\+json\">\\s*", "", blk, perl=TRUE)
+	js <- sub("(?s)\\s*</script>$", "", js, perl=TRUE)
+	rec <- tryCatch(jsonlite::fromJSON(js, simplifyVector=FALSE), error=function(e) NULL)
+	if (is.null(rec)) return(NA_character_)
+
+	titl <- rec[["name"]]
+	if (is.null(titl) || length(titl) != 1L || is.na(titl) || !nzchar(trimws(titl))) {
+		return(NA_character_)
+	}
+	titl <- trimws(titl)
+
+	cr <- rec[["creator"]]
+	if (is.null(cr)) return(NA_character_)
+	if (is.list(cr) && !is.null(cr[["name"]]) && !is.list(cr[["name"]])) cr <- list(cr)
+	aut <- vapply(cr, function(z) {
+		if (is.list(z) && !is.null(z[["name"]])) trimws(as.character(z[["name"]])[1]) else NA_character_
+	}, character(1))
+	aut <- aut[!is.na(aut) & nzchar(aut)]
+	if (!length(aut)) return(NA_character_)
+
+	vers <- NA_character_
+	vhit <- grep("DDI Document version", mf)
+	if (length(vhit) > 0L) {
+		vchunk <- paste(mf[vhit[1]:min(length(mf), vhit[1] + 6L)], collapse=" ")
+		vm <- regmatches(vchunk, regexpr("Version\\s+[0-9][0-9.]*", vchunk))
+		if (length(vm) == 1L && nzchar(vm)) vers <- sub("^Version\\s+", "", vm)
+	}
+
+	dat <- date_published
+	if ((is.na(dat) || !nzchar(dat)) && !is.null(rec[["dateCreated"]]) && nzchar(rec[["dateCreated"]])) {
+		dat <- rec[["dateCreated"]]
+	}
+
+	meta <- data.frame(
+		title = titl,
+		date_published = dat,
+		version = vers,
+		publisher = NA_character_,
+		authors = paste(aut, collapse="; "),
+		stringsAsFactors = FALSE
+	)
+	get_citation(meta, uri)
+}
+
+
 LSMS_metadata <- function(uri, group, path, major, minor, ...) {
 
 	suri <- yuri::simpleURI(uri)
@@ -511,7 +562,7 @@ LSMS_metadata <- function(uri, group, path, major, minor, ...) {
 		publication=NA,
 		date_published=dat,
 		description=des,
-		data_citation=NA,
+		data_citation=lsms_catalog_citation(mf, uri, dat),
 		project = "LSMS-ISA",
 		data_type = "survey"
 	)
